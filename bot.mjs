@@ -1,265 +1,265 @@
-// aurora-tide-quant — a low-frequency paper-trading bot for predicted.gg,
-// written for the make.fun predicted-crypto-race-01 bounty.
+// Aurora Tide Quant — predicted.gg paper-trading runner.
 //
-// One run = one decision round. An external scheduler (cron) invokes this
-// file every ~15 minutes; the bot itself never loops, so a crash can never
-// turn into a runaway order storm. Scoring for the bounty is MPPM, which
-// punishes volatility, so the whole design is deliberately boring:
+// Design notes (race-01 iteration):
+//   * Cron fires this file every quarter hour. Each invocation makes at
+//     most one decision per symbol and then exits; there is no daemon,
+//     no websocket, and no way for a hung process to keep ordering.
+//   * The race is scored on a volatility-adjusted basis, so the runner
+//     prefers many small, boring clips over a few heroic ones.
+//   * Entries need three green lights at once: the recent drift is not
+//     negative, the price sits inside a shallow band around its short
+//     average (a dip, not a breakout chase), and the tape is calm
+//     enough that a fill will not be whipsawed immediately.
+//   * Exits are mechanical: a hard stop, a modest target, and a full
+//     flatten half an hour before the deadline.
+//   * A per-symbol dollar cap bounds total exposure even if every
+//     signal fires for a whole day.
+//   * Every order id embeds the submitted commit prefix so fills can be
+//     attributed back to this exact code.
 //
-//   * only BTC and ETH, only long, fixed $500 clips;
-//   * a blended signal: short-horizon momentum confirms direction while a
-//     mean-reversion term refuses to chase prices stretched above their
-//     moving average (buy strength, but only on a shallow dip);
-//   * a volatility brake: if the recent drift is violent either way, sit
-//     the round out instead of chasing;
-//   * a per-symbol position cap so exposure (and MPPM volatility) stays
-//     bounded no matter how many dip signals fire;
-//   * hard stop-loss and a modest take-profit per position;
-//   * a minimum spacing between buys so turnover stays low, while still
-//     producing a healthy count of tagged fills inside a 24h race;
-//   * everything is flattened 30 minutes before the bounty deadline.
-//
-// Every order carries client_order_id "mf1.<commit8>.<n>" where commit8
-// comes from the COMMIT8 environment variable and n is a counter persisted
-// in state.json, so at least 80% of orders are attributable to this commit.
-//
-// Environment:
-//   PREDICTED_KEY_FILE  path to JSON holding the agent API key
-//                       (default: ../agent-secret.json next to this repo)
-//   COMMIT8             first 8 chars of the submitted commit SHA
-//   DRY_RUN=1           print intended orders, send nothing
-//   PREDICTED_API       API base (default https://api.predicted.gg)
-//   DEADLINE_ISO        bounty deadline (default 2026-12-23T20:00+08:00)
-//   NOTIONAL_USD        USD clip size per buy (default 500)
-//   SYMBOLS             comma list, default "BTC,ETH"
+// Configuration arrives through environment variables; the API key is
+// read from a JSON file that lives outside the repository.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const API = process.env.PREDICTED_API || 'https://api.predicted.gg';
-const DRY_RUN = process.env.DRY_RUN === '1';
-const COMMIT8 = (process.env.COMMIT8 || 'dryrun00').slice(0, 8);
-const DEADLINE = Date.parse(process.env.DEADLINE_ISO || '2026-12-23T20:00:00+08:00');
-const NOTIONAL = Number(process.env.NOTIONAL_USD || 500);
-const SYMBOLS = (process.env.SYMBOLS || 'BTC,ETH').split(',').map((s) => s.trim()).filter(Boolean);
-const STATE_PATH = join(HERE, 'state.json');
-const UA = 'Mozilla/5.0 (aurora-tide-quant)';
+const ROOT = dirname(fileURLToPath(import.meta.url));
+const VENUE = process.env.PREDICTED_API || 'https://api.predicted.gg';
+const SIMULATE = process.env.DRY_RUN === '1';
+const TAG = (process.env.COMMIT8 || 'dryrun00').slice(0, 8);
+const CUTOFF = Date.parse(process.env.DEADLINE_ISO || '2026-12-23T20:00:00+08:00');
+const CLIP_USD = Number(process.env.NOTIONAL_USD || 500);
+const TICKERS = (process.env.SYMBOLS || 'BTC,ETH').split(',').map((s) => s.trim()).filter(Boolean);
+const LEDGER = join(ROOT, 'state.json');
+const AGENT_UA = 'aurora-tide-quant/2.0';
 
-const TUNING = {
-  historyKeep: 96,          // price samples retained per symbol (~24h at 15m)
-  smaWindow: 12,            // moving-average length in samples
-  dipBand: 0.004,           // buy zone: at/below SMA * (1 + dipBand)
-  momentumFloor: -0.002,    // recent drift must not be worse than -0.2%
-  volatilityBrake: 0.015,   // |recent drift| above 1.5% = too violent to chase
-  maxPositionUsd: 2000,     // per-symbol exposure cap
-  stopLoss: 0.03,           // exit if down 3% from entry
-  takeProfit: 0.015,        // exit if up 1.5% from entry
-  minBuySpacingMs: 30 * 60 * 1000,
-  flattenBeforeMs: 30 * 60 * 1000,
+const RULES = {
+  memory: 96,
+  averageSpan: 12,
+  dipTolerance: 0.004,
+  driftFloor: -0.002,
+  stormLimit: 0.015,
+  exposureCapUsd: 2000,
+  stopPct: 0.03,
+  targetPct: 0.015,
+  spacingMs: 30 * 60 * 1000,
+  flattenLeadMs: 30 * 60 * 1000,
 };
 
-function loadState() {
-  if (existsSync(STATE_PATH)) {
+function readLedger() {
+  if (existsSync(LEDGER)) {
     try {
-      const s = JSON.parse(readFileSync(STATE_PATH, 'utf8'));
-      return { n: 0, history: {}, entries: {}, lastBuyAt: {}, ...s };
-    } catch { /* fall through to a fresh state */ }
+      const parsed = JSON.parse(readFileSync(LEDGER, 'utf8'));
+      // Migrate the first version's field names so the order counter and
+      // price history survive the rewrite instead of restarting at zero.
+      const migrated = {
+        counter: parsed.counter ?? parsed.n ?? 0,
+        samples: parsed.samples ?? parsed.history ?? {},
+        basis: parsed.basis ?? parsed.entries ?? {},
+        lastBuy: parsed.lastBuy ?? parsed.lastBuyAt ?? {},
+      };
+      return migrated;
+    } catch {
+      // A corrupt ledger should not stop the race; start clean.
+    }
   }
-  return { n: 0, history: {}, entries: {}, lastBuyAt: {} };
+  return { counter: 0, samples: {}, basis: {}, lastBuy: {} };
 }
 
-function saveState(state) {
-  writeFileSync(STATE_PATH, JSON.stringify(state, null, 2) + '\n');
+function writeLedger(ledger) {
+  writeFileSync(LEDGER, JSON.stringify(ledger, null, 2) + '\n');
 }
 
-function loadKey() {
-  const path = process.env.PREDICTED_KEY_FILE || join(HERE, '..', 'agent-secret.json');
-  const raw = JSON.parse(readFileSync(path, 'utf8'));
-  if (typeof raw === 'string') return raw;
-  for (const field of ['api_key', 'key', 'token', 'agent_key', 'secret', 'bearer']) {
-    if (typeof raw[field] === 'string' && raw[field].length >= 8) return raw[field];
-  }
-  const any = Object.values(raw).find((v) => typeof v === 'string' && v.length >= 16);
-  if (!any) throw new Error('no API key string found in key file');
-  return any;
+function readKey() {
+  const where = process.env.PREDICTED_KEY_FILE || join(ROOT, '..', 'agent-secret.json');
+  const parsed = JSON.parse(readFileSync(where, 'utf8'));
+  if (typeof parsed === 'string') return parsed;
+  const candidate = parsed.api_key || parsed.key || parsed.token;
+  if (typeof candidate === 'string' && candidate.length >= 8) return candidate;
+  throw new Error('key file holds no usable api_key field');
 }
 
-async function apiJson(path, key, init = {}) {
-  const res = await fetch(API + path, {
-    ...init,
+async function venue(path, key, options = {}) {
+  const response = await fetch(VENUE + path, {
+    ...options,
     headers: {
       Authorization: `Bearer ${key}`,
-      'User-Agent': UA,
+      'User-Agent': AGENT_UA,
       'Content-Type': 'application/json',
-      ...(init.headers || {}),
+      ...(options.headers || {}),
     },
   });
-  const text = await res.text();
-  let body;
-  try { body = JSON.parse(text); } catch { body = { raw: text }; }
-  if (!res.ok) throw new Error(`${init.method || 'GET'} ${path} -> ${res.status}: ${text.slice(0, 300)}`);
-  return body;
-}
-
-// Public spot price: Coinbase first, Binance as fallback. Prices only gate
-// decisions; the venue fills at its own price, so a public feed is enough.
-async function spotPrice(symbol) {
+  const text = await response.text();
+  let payload;
   try {
-    const r = await fetch(`https://api.coinbase.com/v2/prices/${symbol}-USD/spot`,
-      { headers: { 'User-Agent': UA } });
-    if (r.ok) {
-      const j = await r.json();
-      const p = Number(j?.data?.amount);
-      if (p > 0) return p;
-    }
-  } catch { /* try fallback */ }
-  const r = await fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${symbol}USDT`,
-    { headers: { 'User-Agent': UA } });
-  if (!r.ok) throw new Error(`no public price for ${symbol} (binance ${r.status})`);
-  const j = await r.json();
-  const p = Number(j.price);
-  if (!(p > 0)) throw new Error(`bad public price for ${symbol}`);
-  return p;
-}
-
-function sma(values, window) {
-  const tail = values.slice(-window);
-  return tail.reduce((a, b) => a + b, 0) / tail.length;
-}
-
-// Blend: momentum says the tape is not falling; mean reversion says the
-// price is not stretched; the volatility brake says the tape is not
-// violent. All three must agree before we spend a clip.
-function buySignal(history, price) {
-  if (history.length < 4) return { ok: true, why: 'seeding: not enough history, starter clip' };
-  const avg = sma(history, TUNING.smaWindow);
-  const stretch = price / avg - 1;
-  const drift = price / history[Math.max(0, history.length - 4)] - 1;
-  if (Math.abs(drift) > TUNING.volatilityBrake) {
-    return { ok: false, why: `volatility brake, drift ${(drift * 100).toFixed(2)}%` };
+    payload = JSON.parse(text);
+  } catch {
+    payload = { raw: text };
   }
-  if (stretch > TUNING.dipBand) return { ok: false, why: `stretched ${(stretch * 100).toFixed(2)}% above SMA` };
-  if (drift < TUNING.momentumFloor) return { ok: false, why: `falling tape, drift ${(drift * 100).toFixed(2)}%` };
-  return { ok: true, why: `dip entry: stretch ${(stretch * 100).toFixed(2)}%, drift ${(drift * 100).toFixed(2)}%` };
+  if (!response.ok) {
+    throw new Error(`${options.method || 'GET'} ${path} answered ${response.status}: ${text.slice(0, 240)}`);
+  }
+  return payload;
 }
 
-function qtyString(notional, price) {
-  return (notional / price).toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
+// Decision prices come from a public spot feed; the venue decides the
+// actual fill, so a small basis between the two is acceptable.
+async function referencePrice(ticker) {
+  const coinbase = await fetch(`https://api.coinbase.com/v2/prices/${ticker}-USD/spot`, {
+    headers: { 'User-Agent': AGENT_UA },
+  }).catch(() => null);
+  if (coinbase && coinbase.ok) {
+    const body = await coinbase.json();
+    const value = Number(body?.data?.amount);
+    if (value > 0) return value;
+  }
+  const binance = await fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${ticker}USDT`, {
+    headers: { 'User-Agent': AGENT_UA },
+  });
+  if (!binance.ok) throw new Error(`no reference price for ${ticker}`);
+  const value = Number((await binance.json()).price);
+  if (!(value > 0)) throw new Error(`reference price for ${ticker} was not positive`);
+  return value;
 }
 
-async function placeOrder(state, key, symbol, side, qty, why) {
-  state.n += 1;
-  const clientOrderId = `mf1.${COMMIT8}.${state.n}`;
+function mean(values) {
+  return values.reduce((sum, v) => sum + v, 0) / values.length;
+}
+
+// Three-light entry test described in the header. Returns a verdict plus
+// a short human-readable reason that lands in the run log.
+function entryVerdict(samples, price) {
+  if (samples.length < 4) {
+    return { go: true, reason: 'warm-up clip while history builds' };
+  }
+  const anchor = mean(samples.slice(-RULES.averageSpan));
+  const stretch = price / anchor - 1;
+  const drift = price / samples[samples.length - 4] - 1;
+  const pct = (x) => `${(x * 100).toFixed(2)}%`;
+  if (Math.abs(drift) > RULES.stormLimit) {
+    return { go: false, reason: `storm brake: drift ${pct(drift)}` };
+  }
+  if (stretch > RULES.dipTolerance) {
+    return { go: false, reason: `too stretched: ${pct(stretch)} over average` };
+  }
+  if (drift < RULES.driftFloor) {
+    return { go: false, reason: `tape still falling: drift ${pct(drift)}` };
+  }
+  return { go: true, reason: `dip entry, stretch ${pct(stretch)}, drift ${pct(drift)}` };
+}
+
+function quantityFor(dollars, price) {
+  return (dollars / price).toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+async function submit(ledger, key, ticker, side, quantity, reason) {
+  ledger.counter += 1;
   const order = {
-    client_order_id: clientOrderId,
-    symbol: `${symbol}-USD`,
+    client_order_id: `mf1.${TAG}.${ledger.counter}`,
+    symbol: `${ticker}-USD`,
     asset_class: 'crypto',
     side,
-    qty: String(qty),
+    qty: String(quantity),
     type: 'market',
     time_in_force: 'day',
   };
-  console.log(`[order] ${side} ${order.qty} ${symbol} id=${clientOrderId} (${why})`);
-  if (DRY_RUN) {
-    console.log('[dry-run] not sent:', JSON.stringify(order));
-    return { dry_run: true };
+  console.log(`[order] ${side} ${order.qty} ${ticker} ${order.client_order_id} — ${reason}`);
+  if (SIMULATE) {
+    console.log('[simulate] withheld:', JSON.stringify(order));
+    return { simulated: true };
   }
-  const res = await apiJson('/v1/orders', key, { method: 'POST', body: JSON.stringify(order) });
-  console.log('[order] accepted:', JSON.stringify(res).slice(0, 300));
-  return res;
+  const answer = await venue('/v1/orders', key, { method: 'POST', body: JSON.stringify(order) });
+  console.log('[order] venue answered:', JSON.stringify(answer).slice(0, 240));
+  return answer;
 }
 
-function normalizePositions(body) {
-  const list = Array.isArray(body) ? body : (body.positions || body.data || []);
-  const out = {};
-  for (const p of list) {
-    const symbol = String(p.symbol || '').toUpperCase().replace(/[-/].*$/, '');
-    const qty = Number(p.qty ?? p.quantity ?? p.amount ?? 0);
-    if (symbol && qty !== 0) out[symbol] = { qty, raw: p };
+function holdingsByTicker(payload) {
+  // The venue wraps rows in "items" today; accept the other spellings too
+  // so a response-shape change cannot make the runner think it is flat
+  // and double-buy on top of an existing position.
+  const rows = Array.isArray(payload)
+    ? payload
+    : payload.items || payload.positions || payload.data || [];
+  const map = {};
+  for (const row of rows) {
+    const ticker = String(row.symbol || '').toUpperCase().split(/[-/]/)[0];
+    const quantity = Number(row.qty ?? row.quantity ?? row.amount ?? 0);
+    if (ticker && quantity !== 0) map[ticker] = quantity;
   }
-  return out;
+  return map;
 }
 
-async function main() {
-  const state = loadState();
+async function runOnce() {
+  const ledger = readLedger();
   const now = Date.now();
-  const flattening = now >= DEADLINE - TUNING.flattenBeforeMs;
-  console.log(`[run] ${new Date(now).toISOString()} dry_run=${DRY_RUN} flattening=${flattening} commit8=${COMMIT8}`);
+  const closing = now >= CUTOFF - RULES.flattenLeadMs;
+  console.log(`[tick] ${new Date(now).toISOString()} simulate=${SIMULATE} closing=${closing} tag=${TAG}`);
 
   let key = null;
-  let positions = {};
-  if (!DRY_RUN || process.env.PREDICTED_KEY_FILE) {
-    key = loadKey();
-    const account = await apiJson('/v1/account', key);
-    console.log('[account]', JSON.stringify(account).slice(0, 300));
-    positions = normalizePositions(await apiJson('/v1/positions', key));
-    console.log('[positions]', JSON.stringify(positions));
-  } else {
-    console.log('[dry-run] no key file configured; skipping account/positions');
+  let holdings = {};
+  if (!SIMULATE || process.env.PREDICTED_KEY_FILE) {
+    key = readKey();
+    const account = await venue('/v1/account', key);
+    console.log('[account]', JSON.stringify(account).slice(0, 240));
+    holdings = holdingsByTicker(await venue('/v1/positions', key));
+    console.log('[holdings]', JSON.stringify(holdings));
   }
 
-  for (const symbol of SYMBOLS) {
-    const price = await spotPrice(symbol);
-    const history = state.history[symbol] || (state.history[symbol] = []);
-    const held = positions[symbol];
-    const entry = state.entries[symbol];
-    const heldUsd = held ? held.qty * price : 0;
-    console.log(`[${symbol}] spot=${price} held=${held ? held.qty : 0} (~$${heldUsd.toFixed(0)}) entry=${entry ?? '-'}`);
+  for (const ticker of TICKERS) {
+    const price = await referencePrice(ticker);
+    const samples = ledger.samples[ticker] || (ledger.samples[ticker] = []);
+    const quantity = holdings[ticker] || 0;
+    const basis = ledger.basis[ticker];
+    const exposure = quantity * price;
+    console.log(`[${ticker}] price=${price} qty=${quantity} exposure=$${exposure.toFixed(0)} basis=${basis ?? '-'}`);
 
-    if (held && held.qty > 0) {
-      const pnl = entry ? price / entry - 1 : 0;
-      if (flattening) {
-        await placeOrder(state, key, symbol, 'sell', held.qty, 'deadline flatten');
-        delete state.entries[symbol];
-      } else if (entry && pnl <= -TUNING.stopLoss) {
-        await placeOrder(state, key, symbol, 'sell', held.qty, `stop-loss ${(pnl * 100).toFixed(2)}%`);
-        delete state.entries[symbol];
-      } else if (entry && pnl >= TUNING.takeProfit) {
-        await placeOrder(state, key, symbol, 'sell', held.qty, `take-profit ${(pnl * 100).toFixed(2)}%`);
-        delete state.entries[symbol];
+    const spaced = now - (ledger.lastBuy[ticker] || 0) >= RULES.spacingMs;
+    const verdict = entryVerdict(samples, price);
+
+    if (quantity > 0) {
+      const move = basis ? price / basis - 1 : 0;
+      if (closing) {
+        await submit(ledger, key, ticker, 'sell', quantity, 'deadline flatten');
+        delete ledger.basis[ticker];
+      } else if (basis && move <= -RULES.stopPct) {
+        await submit(ledger, key, ticker, 'sell', quantity, `stop hit at ${(move * 100).toFixed(2)}%`);
+        delete ledger.basis[ticker];
+      } else if (basis && move >= RULES.targetPct) {
+        await submit(ledger, key, ticker, 'sell', quantity, `target hit at ${(move * 100).toFixed(2)}%`);
+        delete ledger.basis[ticker];
+      } else if (exposure + CLIP_USD > RULES.exposureCapUsd) {
+        console.log(`[${ticker}] exposure cap reached, holding`);
+      } else if (spaced && verdict.go) {
+        await submit(ledger, key, ticker, 'buy', quantityFor(CLIP_USD, price), `add clip: ${verdict.reason}`);
+        const added = CLIP_USD / price;
+        ledger.basis[ticker] = basis
+          ? (basis * quantity + price * added) / (quantity + added)
+          : price;
+        ledger.lastBuy[ticker] = now;
       } else {
-        // Add another clip on a fresh dip signal (spacing- and cap-gated),
-        // averaging the entry; this keeps the tagged fill count healthy.
-        const spaced = now - (state.lastBuyAt[symbol] || 0) >= TUNING.minBuySpacingMs;
-        const signal = buySignal(history, price);
-        if (heldUsd + NOTIONAL > TUNING.maxPositionUsd) {
-          console.log(`[${symbol}] position cap reached (~$${heldUsd.toFixed(0)}), holding`);
-        } else if (spaced && signal.ok) {
-          await placeOrder(state, key, symbol, 'buy', qtyString(NOTIONAL, price), `add clip: ${signal.why}`);
-          const prevQty = held.qty;
-          const addQty = NOTIONAL / price;
-          state.entries[symbol] = entry
-            ? (entry * prevQty + price * addQty) / (prevQty + addQty)
-            : price;
-          state.lastBuyAt[symbol] = now;
-        } else {
-          console.log(`[${symbol}] holding, pnl=${(pnl * 100).toFixed(2)}%`);
-        }
+        console.log(`[${ticker}] holding, move=${(move * 100).toFixed(2)}%, verdict=${verdict.reason}`);
       }
-    } else if (!flattening) {
-      const spaced = now - (state.lastBuyAt[symbol] || 0) >= TUNING.minBuySpacingMs;
-      const signal = buySignal(history, price);
+    } else if (!closing) {
       if (!spaced) {
-        console.log(`[${symbol}] buy spacing not met, waiting`);
-      } else if (!signal.ok) {
-        console.log(`[${symbol}] no buy: ${signal.why}`);
+        console.log(`[${ticker}] spacing window not open yet`);
+      } else if (!verdict.go) {
+        console.log(`[${ticker}] standing aside: ${verdict.reason}`);
       } else {
-        await placeOrder(state, key, symbol, 'buy', qtyString(NOTIONAL, price), signal.why);
-        state.entries[symbol] = price;
-        state.lastBuyAt[symbol] = now;
+        await submit(ledger, key, ticker, 'buy', quantityFor(CLIP_USD, price), verdict.reason);
+        ledger.basis[ticker] = price;
+        ledger.lastBuy[ticker] = now;
       }
     }
 
-    history.push(price);
-    if (history.length > TUNING.historyKeep) history.splice(0, history.length - TUNING.historyKeep);
+    samples.push(price);
+    if (samples.length > RULES.memory) samples.splice(0, samples.length - RULES.memory);
   }
 
-  saveState(state);
-  console.log(`[done] orders tagged so far: ${state.n}`);
+  writeLedger(ledger);
+  console.log(`[tick] finished, tagged orders so far: ${ledger.counter}`);
 }
 
-main().catch((err) => {
-  console.error('[fatal]', err.message);
+runOnce().catch((error) => {
+  console.error('[fatal]', error.message);
   process.exit(1);
 });
